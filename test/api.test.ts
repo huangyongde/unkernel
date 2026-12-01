@@ -25,7 +25,9 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 
 const spec = process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts";
@@ -238,7 +240,27 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 		assert.equal(first(k, "loading ⇒ done"), "", "not at the end: no prompt");
 	});
 
-	test("worker mode: exit codes (restart, panic), an AbortSignal stops it", async (t) => {
+	// V8 keeps a suspended JSPI stack as a garbage-collection root: a stopped kernel must unwind them all.
+	test("a stopped inline kernel and its memory are garbage collected", async () => {
+		setFlagsFromString("--expose-gc");
+		const gc = runInNewContext("gc") as () => void;
+		const memory = await (async () => {
+			const vm = await createKernel({ kernel: testKernel, cpus: testCpus, log: () => {}, onProgress: () => {} });
+			try {
+				await screen(vm).waitFor(PROMPT);
+				return new WeakRef(vm.kernel.memory);
+			} finally {
+				await vm.stop({ reason: "test over" });
+			}
+		})();
+		for (let i = 0; i < 50 && memory.deref(); i++) {
+			await new Promise((r) => setTimeout(r, 20));
+			gc();
+		}
+		assert.equal(memory.deref(), undefined, "the stopped kernel's memory is still reachable");
+	});
+
+	test("worker mode: exit codes (restart, panic)", async (t) => {
 		await Promise.all([
 			(async () => {
 				const vm = await boot(t, { worker: true, log: () => {} });
@@ -252,14 +274,30 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 				assert.equal(vm.cmdline, "console=hvc0 rdinit=/bin/true");
 				assert.deepEqual(await vm.exited.then((r) => [r.code, r.kind]), [253, "panic"]);
 			})(),
-			(async () => {
-				const ac = new AbortController();
-				const vm = await boot(t, { worker: true, log: () => {}, signal: ac.signal });
-				await screen(vm).waitFor(PROMPT);
-				ac.abort();
-				assert.deepEqual(await vm.exited.then((r) => [r.code, r.reason]), [130, "aborted"]);
-			})(),
 		]);
+	});
+
+	test("signal: aborted during the boot, createKernel() rejects; aborted after it resolved, the kernel runs on", async (t) => {
+		await Promise.all(MODES.map(async ({ worker, name }) => {
+			// Aborted as the kernel is set up, before it has started: rejected.
+			const ac = new AbortController();
+			const err = await createKernel({
+				kernel: testKernel, cpus: testCpus, worker, log: () => {}, signal: ac.signal,
+				onProgress: (p) => { if (p.stage === "instantiate" || p.stage === "start") ac.abort(); },
+			}).then((vm) => { t.after(() => vm.stop({ reason: "test cleanup" })); }, (e: unknown) => e);
+			assert.equal((err as Error)?.name, "BootError", `${name}: rejected with a BootError, got ${String(err)}`);
+			assert.equal((err as Error).message, "aborted", name);
+			// Aborted after the boot: no effect (to stop the kernel then, the caller calls stop() itself).
+			const ac2 = new AbortController();
+			const vm = await boot(t, { worker, log: () => {}, signal: ac2.signal });
+			const { s, waitFor } = screen(vm);
+			await waitFor(PROMPT);
+			ac2.abort();
+			const at = s.text.length;
+			vm.write("echo after-abort-$((6*7))\n");
+			await waitFor(/after-abort-42/, at);
+			assert.equal(await Promise.race([vm.exited.then(() => "exited"), new Promise((r) => setTimeout(r, 200, "running"))]), "running", name);
+		}));
 	});
 
 	test("worker mode: the kernel from a relative path, bytes or a Module; an initrd from bytes", async (t) => {
@@ -291,6 +329,26 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 				(e: Error) => e.name === "BootError" && (e as InstanceType<typeof sdk.BootError>).stage === "download" && /nonexistent/.test(e.message)),
 		]);
 		assert.equal(bytes.byteLength, readFileSync(file).byteLength, "the caller's bytes are not detached");
+	});
+
+	test("loadKernelModule() and loadBytes() read file: URLs and paths from disk; one Module boots several kernels, inline and in a worker, the SMP one on 2 CPUs", async (t) => {
+		const url = testKernel ? pathToFileURL(testKernel) : bundledKernelUrl;
+		const up = await sdk.loadKernelModule(url);
+		assert.ok(up instanceof WebAssembly.Module);
+		assert.ok(await sdk.loadKernelModule(String(url)) instanceof WebAssembly.Module, "a file: URL string");
+		assert.equal(Buffer.compare(await sdk.loadBytes(url), kernelBytes), 0);
+		assert.equal(Buffer.compare(await sdk.loadBytes(path.relative(process.cwd(), kernelFile)), kernelBytes), 0, "a relative path");
+		await assert.rejects(sdk.loadKernelModule("/nonexistent/kernel.wasm"),
+			(e: Error) => e instanceof sdk.BootError && e.stage === "download" && /cannot read \/nonexistent/.test(e.message));
+		const smp = hasSmpPatch ? await sdk.loadKernelModule(url, { smp: true }) : undefined;
+		const runs = [{ kernel: up, cpus: 1, worker: false }, { kernel: up, cpus: 1, worker: false }, { kernel: up, cpus: 1, worker: true },
+			...(smp ? [{ kernel: smp, cpus: 2, worker: false }] : [])];
+		await Promise.all(runs.map(async (o) => {
+			const vm = await boot(t, { ...o, log: () => {} });
+			const { stdout, exitCode } = await vm.exec("nproc");
+			assert.equal(exitCode, 0);
+			assert.equal(stdout.trim(), String(o.cpus), `${o.cpus} CPU(s)${o.worker ? " in a worker" : ""}`);
+		}));
 	});
 
 	test("worker mode rejects device objects (naming the spec instead)", async (t) => {
