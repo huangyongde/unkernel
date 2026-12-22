@@ -53,7 +53,8 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   device filters only), 9p `metatimeout`, the kthread park
   points, the cgroup freezer's trap left for a park cycle, the random
   vmfork reseed, the sched, cpuset fork, kthread,
-  workqueue and csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  workqueue and csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the fair server of a CPU
+  brought up after boot, the switch for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
@@ -472,7 +473,8 @@ was no faster). The bundle, the page, the CLI's
 default and `createKernel()` use it; `vmlinux` stays the build input and
 the reference (`--kernel vendor/build/kernel/vmlinux`). `lower` is
 required: `wasm-opt` is `$WASM_OPT`, then `vendor/toolchain/binaryen`
-(build.sh fetches Binaryen 133 there), then `PATH`, and must know
+(build.sh fetches Binaryen 134.a there), then `PATH`, and must be version
+134+ (earlier versions drop `atomic.fence` under `-O2`) with
 `--table64-lowering`.
 
 ## Two kernels: UP and SMP
