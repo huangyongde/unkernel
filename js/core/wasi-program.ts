@@ -130,6 +130,8 @@ export const LINUX_FUNCTIONS = ["syscall", "spawn", "sigaction", "sigtake", "sta
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
 const SYS_dup3 = 24, SYS_close = 57;
+/** struct ul_spawn's flags that give the process a uid, gid or groups (all three; the groups), and the most groups (kwwasi.c GROUPS_MAX). */
+const SPAWN_IDS = 16 | 32 | 64, SPAWN_GROUPS = 64, GROUPS_MAX = 65536;
 /** Linux errno values this side gives itself. */
 const EBIG = 7, EFAULT = 14, EINVAL = 22;
 
@@ -352,9 +354,14 @@ class ProcExit extends Error {
 
 /** @internal Little-endian frame builder. */
 export class Enc {
-	#buf = new Uint8Array(64);
-	#dv = new DataView(this.#buf.buffer);
+	#buf: Uint8Array;
+	#dv: DataView;
 	#len = 8; // room for the frame header
+	/** `room`: the payload bytes to expect (more make it grow). */
+	constructor(room = 56) {
+		this.#buf = new Uint8Array(8 + room);
+		this.#dv = new DataView(this.#buf.buffer);
+	}
 	#grow(n: number): void {
 		if (this.#len + n <= this.#buf.length) return;
 		let cap = this.#buf.length * 2;
@@ -1031,7 +1038,7 @@ class Program {
 		if (n > 6) return BigInt(-EINVAL);
 		if (!this.#inside(args, n * 16)) return BigInt(-EFAULT);
 		const u8 = this.#u8, dv = this.#dv;
-		const req = new Enc().u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
+		const req = new Enc(8 + n * 16).u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
 		let total = 0;
 		for (let i = 0; i < n; i++) {
 			const p = args + i * 16, kind = dv.getUint32(p, true), value = dv.getBigUint64(p + 8, true);
@@ -1070,13 +1077,17 @@ class Program {
 	 * struct ul_spawn: u32 path, argv, envp (0: the program's own), cwd (0:
 	 * the same), actions, n_actions, flags (1 $PATH, 2 setsid, 4 setpgroup),
 	 * pgroup, u64 sigmask, u64 sigdefault; an action is u32 op, fd, arg, mode,
-	 * path (kwwasi.c, do_spawn_proc()).
+	 * path (kwwasi.c, do_spawn_proc()). With one of the flags 16 (uid), 32
+	 * (gid) and 64 (groups), and only then, u32 uid, gid, groups, n_groups
+	 * follow (a program built before them has none).
 	 */
 	#spawn(ptr: number): Maybe<number> {
 		if (!this.#inside(ptr, 48)) return -EFAULT;
 		const dv = this.#dv, u32 = (i: number) => dv.getUint32(ptr + i * 4, true);
 		const envp = u32(2), nact = u32(5), flags = u32(6);
-		if (flags & ~7) return -EINVAL;
+		if (flags & ~(7 | SPAWN_IDS)) return -EINVAL;
+		const ids = !!(flags & SPAWN_IDS);
+		if (ids && !this.#inside(ptr, 64)) return -EFAULT;
 		const none = new Uint8Array(1);
 		let room = LINUX_MAX, bad = 0;
 		const str = (p: number): Uint8Array => {
@@ -1109,6 +1120,14 @@ class Program {
 			const a = (j: number) => dv.getUint32(at + i * 20 + j * 4, true);
 			room -= 24;
 			req.u32(a(0)).u32(a(1)).u32(a(2)).u32(a(3)).str(a(4) ? str(a(4)) : none);
+		}
+		if (ids && !bad) {
+			const n = flags & SPAWN_GROUPS ? u32(15) : 0;
+			if (n > GROUPS_MAX) return -EINVAL;
+			if (n * 4 > room) return -EBIG;
+			if (!this.#inside(u32(14), n * 4)) return -EFAULT;
+			req.u32(u32(12)).u32(u32(13)).u32(n);
+			for (let i = 0; i < n; i++) req.u32(dv.getUint32(u32(14) + i * 4, true));
 		}
 		if (bad) return -bad;
 		return then(this.#call(R_SPAWN_PROC, req), (r) => r.linux ? -r.linux : this.#u32(r));
