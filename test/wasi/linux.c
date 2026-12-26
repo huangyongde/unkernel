@@ -82,6 +82,7 @@ static int run(const char *const *argv, struct ul_spawn sp, int in)
 }
 
 static struct ul_start_info info;
+static char cwd0[4096]; // the cwd at the start
 
 static int do_info(void)
 {
@@ -89,12 +90,12 @@ static int do_info(void)
 	int64_t n = ul_call(NR_getcwd, ul_out(cwd, sizeof(cwd)), ul_imm(sizeof(cwd)));
 
 	want("getcwd's length", n, strlen(cwd) + 1);
-	want("cwd", strcmp(cwd, info.cwd), 0);
+	want("cwd", strcmp(cwd, cwd0), 0);
 	want("pid", info.pid, ul_syscall(NR_getpid, 0, 0));
 	want("ppid", info.ppid, ul_syscall(NR_getppid, 0, 0));
 	want("uid", info.uid, ul_syscall(NR_getuid, 0, 0));
 	want("gid", info.gid, ul_syscall(NR_getgid, 0, 0));
-	printf("%u %u %u %u %s\n", info.pid, info.ppid, info.uid, info.gid, info.cwd);
+	printf("%u %u %u %u %s\n", info.pid, info.ppid, info.uid, info.gid, cwd0);
 	return fails;
 }
 
@@ -223,7 +224,7 @@ static int do_cwd(void)
 
 	for (int i = 0; i < 4; i++) {
 		if (i == 2)
-			want("libc chdir", chdir(info.cwd), 0);
+			want("libc chdir", chdir(cwd0), 0);
 		FILE *f = fopen(names[i & 1], "r");
 		printf("%s: %s", names[i & 1], f && fgets(line, sizeof(line), f) ? line : "none\n");
 		if (f)
@@ -240,6 +241,7 @@ static int do_cwd(void)
 	return done("cwd");
 }
 
+static int64_t now_ms(void);
 static uint64_t bit(int sig) { return 1ull << (sig - 1); }
 
 static int do_signal(const char *mode)
@@ -251,7 +253,7 @@ static int do_signal(const char *mode)
 	want("SIGKILL cannot be caught", ul_sigaction(L_SIGKILL, UL_SIG_CATCH), -L_EINVAL);
 	want("nor SIGSEGV here", ul_sigaction(L_SIGSEGV, UL_SIG_CATCH), -L_EINVAL);
 	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
-	want("none yet", ul_sigtake(), 0);
+	want("none yet", ul_sigtake(UL_SIG_ALL), 0);
 	pipe_of(p);
 	printf("ready %d\n", info.pid);
 	fflush(stdout);
@@ -261,7 +263,7 @@ static int do_signal(const char *mode)
 		do
 			for (int i = 0; i < 100000; i++)
 				x = x * 1664525 + 1013904223;
-		while (!(got = ul_sigtake()));
+		while (!(got = ul_sigtake(UL_SIG_ALL)));
 		want("the signal", got, bit(L_SIGUSR1));
 	} else {
 		int64_t r = 0;
@@ -285,13 +287,32 @@ static int do_signal(const char *mode)
 			want("reaped", w == pid && status == L_SIGKILL, 1);
 		}
 		want("the blocked call", r, -L_EINTR);
-		want("again, until it is taken", read(p[0], &c, 1) < 0 && errno == EINTR, 1);
-		want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+		// One call only: those after it wait, as a library's that calls again does, and the signal can still be taken.
+		int64_t t = now_ms();
+		want("then a call waits", poll(0, 0, 200), 0);
+		want("its time", now_ms() - t >= 195, 1);
+		// Another signal, not taken either, ends another call.
+		want("kill itself", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
+		want("the next call", read(p[0], &c, 1) < 0 && errno == EINTR, 1);
+		want("and only that", poll(0, 0, 50), 0);
+		// Those outside the mask stay, and are still found.
+		want("another signal", ul_sigtake(~bit(L_SIGUSR1)), 0);
+		want("the signal", ul_sigtake(bit(L_SIGUSR1)), bit(L_SIGUSR1));
+		// One left by the mask that ended no call yet ends the next.
+		want("kill itself", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
+		want("another signal", ul_sigtake(~bit(L_SIGUSR1)), 0);
+		want("the next call", read(p[0], &c, 1) < 0 && errno == EINTR, 1);
+		want("the signal", ul_sigtake(UL_SIG_ALL), bit(L_SIGUSR1));
+		// Taken before any call would wait: none is ended.
+		want("kill itself again", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
+		while (!ul_sigtake(UL_SIG_ALL))
+			;
+		want("a call after it is taken", poll(0, 0, 50), 0);
 	}
-	want("taken once", ul_sigtake(), 0);
+	want("taken once", ul_sigtake(UL_SIG_ALL), 0);
 	// Its own signal; then ignored; a child's end; a write to a closed pipe.
 	want("kill itself", ul_call(NR_kill, ul_imm(info.pid), ul_imm(L_SIGUSR1)), 0);
-	while (!(got = ul_sigtake()))
+	while (!(got = ul_sigtake(UL_SIG_ALL)))
 		;
 	want("its own signal", got, bit(L_SIGUSR1));
 	want("ignore SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_IGN), 0);
@@ -300,7 +321,7 @@ static int do_signal(const char *mode)
 	const char *t[] = { "true", 0 };
 	struct ul_spawn sp = { .path = "true", .argv = t, .flags = UL_SPAWN_PATH };
 	int pid = ul_spawn(&sp);
-	while (!(got = ul_sigtake()))
+	while (!(got = ul_sigtake(UL_SIG_ALL)))
 		;
 	want("SIGCHLD", got, bit(L_SIGCHLD));
 	want("its child", wait_for(pid, &status, 0), pid);
@@ -357,7 +378,7 @@ static int do_reconnect(void)
 	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
 	signal_soon();
 	want("a connect that a signal ends", ul_call(NR_connect, ul_imm(s), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), -L_EINTR);
-	want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+	want("the signal", ul_sigtake(UL_SIG_ALL), bit(L_SIGUSR1));
 	want("accept", ul_call(NR_accept4, ul_imm(l), ul_imm(0), ul_imm(0), ul_imm(0)) > 0, 1);
 	want("connect again", ul_call(NR_connect, ul_imm(s), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), 0);
 	want("write", write(s, &one, 4), 4);
@@ -390,7 +411,7 @@ static int do_unixfull(void)
 	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
 	signal_soon();
 	want("a send that a signal ends", ul_call(NR_sendto, ul_imm(s), ul_in("x", 1), ul_imm(1), ul_imm(0), ul_in(&a, sizeof(a)), ul_imm(sizeof(a))), -L_EINTR);
-	want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+	want("the signal", ul_sigtake(UL_SIG_ALL), bit(L_SIGUSR1));
 	want("wait4", wait_for(-1, &status, 0) > 0, 1);
 	const char *sh[] = { "sh", "-c", "sleep 0.3; dd bs=64 count=1 of=/dev/null 2>/dev/null", 0 };
 	struct ul_action in = { .op = UL_DUP2, .fd = 0, .arg = (uint32_t)r };
@@ -499,7 +520,7 @@ static int do_longsleep(void)
 	want("catch SIGUSR1", ul_sigaction(L_SIGUSR1, UL_SIG_CATCH), 0);
 	signal_soon();
 	want("a sleep of 49 days", __wasi_poll_oneoff(&sub, &ev, 1, &n), __WASI_ERRNO_INTR);
-	want("the signal", ul_sigtake(), bit(L_SIGUSR1));
+	want("the signal", ul_sigtake(UL_SIG_ALL), bit(L_SIGUSR1));
 	return done("longsleep");
 }
 
@@ -528,6 +549,35 @@ static int do_refused(void)
 	want("a socklen_t beyond the buffer", ul_call(NR_getsockname, ul_imm(0), ul_out(big, 16), ul_inout(&alen, 4)), -L_EFAULT);
 	want("a path without its NUL", ul_call(NR_chdir, ul_in("/tmp", 4)), -L_EFAULT);
 	want("a buffer outside the memory", ul_call(NR_uname, ul_out(0xfffffff0u, 390)), -L_EFAULT);
+	// NULL, with a size or without, is NULL to the call, not address 0 of the memory.
+	static char *volatile null;
+	uint8_t low[256];
+	int status = -1;
+	memcpy(low, null, sizeof(low));
+	want("a NULL struct", ul_call(NR_fstat, ul_imm(0), ul_out(null, 128)), -L_EFAULT);
+	want("a NULL buffer to read into", ul_call(NR_getcwd, ul_out(null, 64), ul_imm(64)), -L_EFAULT);
+	want("a NULL path", ul_call(NR_chdir, ul_in(null, 1)), -L_EFAULT);
+	want("NULL for a number", ul_call(NR_close, ul_in(null, 4)), -L_EINVAL);
+	want("a NULL start_info", ul_start_info(0, sizeof(info)), -L_EFAULT);
+	want("start_info's size", ul_start_info(0, 0), sizeof(info));
+	// A shorter struct gets its part; what a longer one has beyond this host's is 0.
+	uint32_t more[8];
+	memset(more, 0xff, sizeof(more));
+	want("a short start_info", ul_start_info((void *)more, 4), sizeof(info));
+	want("its part alone", more[0] == info.pid && more[1] == ~0u, 1);
+	want("a long start_info", ul_start_info((void *)more, sizeof(more)), sizeof(info));
+	want("0 after what is known", more[5] == info.egid && !more[6] && !more[7], 1);
+	char few[2] = "#";
+	want("start_cwd's size", ul_start_cwd(0, 0), strlen(cwd0) + 1);
+	want("start_cwd without room", ul_start_cwd(few, 1) == (int)strlen(cwd0) + 1 && few[0] == '#', 1);
+	want("a NULL start_cwd", ul_start_cwd(0, 4096), -L_EFAULT);
+	const char *t[] = { "true", 0 };
+	want("a NULL program", ul_spawn(&(struct ul_spawn){ .argv = t }), -L_EFAULT);
+	want("a NULL spawn", ul_spawn((const struct ul_spawn *)null), -L_EFAULT);
+	int child = ul_spawn(&(struct ul_spawn){ .path = "true", .argv = t, .flags = UL_SPAWN_PATH });
+	want("wait4 with a NULL rusage", ul_call(NR_wait4, ul_imm(child), ul_out(&status, 4), ul_imm(0), ul_out(null, 144)), child);
+	want("its status", status, 0);
+	want("nothing written at 0", memcmp(low, null, sizeof(low)), 0);
 	want("an oversized buffer", ul_call(NR_getcwd, ul_out(big, sizeof(big)), ul_imm(sizeof(big))), -L_E2BIG);
 	want("the largest one", ul_call(NR_getcwd, ul_out(big, 1 << 20), ul_imm(1 << 20)) > 0, 1);
 	// kwwasi's own descriptors (from 512 on) cannot be closed, replaced or handed to a child, by these calls or WASI's.
@@ -554,7 +604,8 @@ int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "";
 
-	want("start_info", ul_start_info(&info, sizeof(info)), 24 + (int)strlen(info.cwd) + 1);
+	want("start_info", ul_start_info(&info, sizeof(info)), sizeof(info));
+	want("start_cwd", ul_start_cwd(cwd0, sizeof(cwd0)), strlen(cwd0) + 1);
 	if (!strcmp(mode, "info"))
 		return do_info();
 	if (!strcmp(mode, "spawn"))

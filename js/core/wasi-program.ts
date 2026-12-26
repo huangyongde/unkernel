@@ -18,7 +18,8 @@
 // the same module on the owner's shared memory, each with a channel and a
 // kwwasi connection of its own (wasi-exec.ts, Program; kwwasi.c, Threads).
 // thread-spawn is a request (R_SPAWN) that returns the new thread's tid
-// once kwwasi's pthread for it has connected; the owner then starts its
+// once kwwasi's pthread for it has connected; the spawning thread says that
+// it has the tid ("spawned"), and the owner then starts the new thread's
 // worker, whose "start" brings `thread`, and it calls
 // `wasi_thread_start(tid, arg)`. A thread that returns sends "done";
 // proc_exit or a trap in any thread sends "exit", which ends the program.
@@ -109,6 +110,7 @@ const R_SYSCALL = 45;
 const R_SPAWN_PROC = 46;
 const R_SIGACTION = 47;
 const R_SIGTAKE = 48;
+const R_SIGFD = 49;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
@@ -122,18 +124,23 @@ export const WASI_MEMORY = { module: "env", name: "memory" } as const;
  * @internal The Linux module: system calls, processes and signals of the
  * guest, for a program that imports it (Program's #linuxCalls(); the C
  * declarations are test/wasi/unkernel-linux.h, the design is in kwwasi.c's
- * top). Not `unkernel`, the module of the kernel's own host imports; `v1`,
- * as WASI's `preview1`, so that another layout can be served beside it.
+ * top). Not `unkernel`, the module of the kernel's own host imports; with a
+ * version, as WASI's `preview1`, so that another layout can be served beside
+ * it. `v0` may still change without another name.
  */
-export const LINUX_MODULE = "unkernel_linux_v1";
-export const LINUX_FUNCTIONS = ["syscall", "spawn", "sigaction", "sigtake", "start_info"];
+export const LINUX_MODULE = "unkernel_linux_v0";
+export const LINUX_FUNCTIONS = ["syscall", "sendmsg", "recvmsg", "spawn", "sigaction", "sigtake", "sigfd", "start_info", "start_cwd"];
 /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
 const LINUX_MAX = 1 << 20;
-const SYS_dup3 = 24, SYS_close = 57;
+/** struct ul_action's op that opens a path. */
+const ACTION_OPEN = 3;
+const SYS_dup3 = 24, SYS_close = 57, SYS_sendmsg = 211, SYS_recvmsg = 212;
+/** The most iovecs one message has (Linux's UIO_MAXIOV), and the size of its longest name (struct sockaddr_storage). */
+const IOV_MAX = 1024, NAME_MAX = 128;
 /** struct ul_spawn's flags that give the process a uid, gid or groups (all three; the groups), and the most groups (kwwasi.c GROUPS_MAX). */
 const SPAWN_IDS = 16 | 32 | 64, SPAWN_GROUPS = 64, GROUPS_MAX = 65536;
 /** Linux errno values this side gives itself. */
-const EBIG = 7, EFAULT = 14, EINVAL = 22;
+const EBIG = 7, EFAULT = 14, EINVAL = 22, ENOSYS = 38, EMSGSIZE = 90;
 
 /** The most one read or write asks of kwwasi. */
 const MAX_IO = 1 << 20;
@@ -157,9 +164,12 @@ const MAX_IO = 1 << 20;
  * owner only once its event loop takes the request, which on a busy thread
  * is much later. CH_SIGNAL, an Int32 index (bytes 16-19): the owner sets it
  * to 1 on kwwasi's EV_SIGNAL (a signal the program catches has come).
+ * CH_SPAWNED, an Int32 index (bytes 20-23): how many thread-spawns of this
+ * thread have returned a tid, written by the worker as the last thing before
+ * each returns (after its "spawned", which can take long: it wakes the owner).
  */
 export const CH_REQ = 0, CH_REP = 1, CH_LEN = 2, CH_SLEEP = 3, CH_CPU0 = 4, CH_WAITED = 5, CH_WAITING = 6;
-export const CH_SIGNAL = 4;
+export const CH_SIGNAL = 4, CH_SPAWNED = 5;
 /**
  * @internal A request on the channel that the owner answers itself, never
  * sent to kwwasi (no payload): the CPU time of the program's threads but
@@ -450,6 +460,8 @@ export type WasiFromProgram =
 	| { t: "exit"; code: number; msg: string; failed: boolean }
 	/** A thread's `wasi_thread_start` returned (the program goes on); `cpu`: its CPU time (ns), where the engine tells it. */
 	| { t: "done"; cpu?: bigint }
+	/** This thread's `n`th thread-spawn returns `tid`: that thread may start once CH_SPAWNED is `n` (wasi-exec.ts, Program's #held). */
+	| { t: "spawned"; tid: number; n: number }
 	| { t: "log"; msg: string };
 
 /** What an embedder's import module (WasiExecOptions.imports) is made with. */
@@ -992,12 +1004,13 @@ class Program {
 		return made;
 	}
 
-	/** Is [ptr, ptr + len) in the program's memory? */
+	/** Is [ptr, ptr + len) in the program's memory? Address 0 is, for wasm, but it is C's NULL: only nothing is there. */
 	#inside(ptr: number, len: number): boolean {
-		return ptr + len <= this.memory!.buffer.byteLength;
+		return (ptr !== 0 || len === 0) && ptr + len <= this.memory!.buffer.byteLength;
 	}
-	/** The C string at `ptr` with its NUL, at most `max` bytes of it (undefined: none, or longer). */
+	/** The C string at `ptr` with its NUL, at most `max` bytes of it (undefined: NULL, none, or longer). */
 	#cstr(ptr: number, max: number): Uint8Array | undefined {
+		if (!ptr) return undefined;
 		const u8 = this.#u8;
 		for (let end = ptr; end < u8.length && end - ptr < max; end++) if (!u8[end]) return u8.slice(ptr, end + 1);
 		return undefined;
@@ -1013,28 +1026,46 @@ class Program {
 		return {
 			// (u32 nr, u32 n, const struct ul_arg args[n]: u32 kind, u32 len, u64 value) -> i64
 			syscall: (nr: number, n: number, args: number) => this.#syscall(nr >>> 0, n >>> 0, args >>> 0),
+			// (i32 fd, const struct ul_msghdr *, u32 flags) -> i32 bytes
+			sendmsg: (fd: number, msg: number, flags: number) => this.#sendmsg(fd, msg >>> 0, flags),
+			// (i32 fd, struct ul_msghdr *, u32 flags) -> i32 bytes
+			recvmsg: (fd: number, msg: number, flags: number) => this.#recvmsg(fd, msg >>> 0, flags),
 			// (const struct ul_spawn *) -> i32 pid
 			spawn: (ptr: number) => this.#spawn(ptr >>> 0),
 			// (u32 signal, u32 how: 0 default, 1 ignore, 2 catch) -> i32
 			sigaction: (sig: number, how: number) => then(this.#call(R_SIGACTION, new Enc().u32(sig).u32(how)), (r) => -r.linux),
-			// () -> u64, the signals caught since the last call (bit n-1: signal n)
-			sigtake: () => this.#sigtake(),
-			// (buf, len) -> u32, the whole size: u32 pid, ppid, uid, euid, gid, egid, then the cwd with its NUL
+			// (u64 mask) -> u64, the caught signals in it that were not taken yet (bit n-1: signal n)
+			sigtake: (mask: bigint) => this.#sigtake(mask),
+			// () -> i32 fd, readable while a caught signal is not taken
+			sigfd: () => then(this.#call(R_SIGFD, new Enc()), (r) => r.linux ? -r.linux : this.#u32(r)),
+			// (buf, len) -> i32, the size known here: u32 pid, ppid, uid, euid, gid, egid (later fields go after them; those a program knows and this does not are 0)
 			start_info: (buf: number, len: number) => {
-				const { ids, cwd } = this.#linux!;
-				const b = new Uint8Array(ids.length * 4 + cwd.length + 1), dv = new DataView(b.buffer);
-				ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
-				b.set(cwd, ids.length * 4);
+				const { ids } = this.#linux!;
 				buf >>>= 0;
-				const n = Math.min(len >>> 0, b.length);
-				if (!this.#inside(buf, n)) return -EFAULT;
-				this.#u8.set(b.subarray(0, n), buf);
+				len >>>= 0;
+				if (!this.#inside(buf, len)) return -EFAULT;
+				const b = new Uint8Array(ids.length * 4), dv = new DataView(b.buffer);
+				ids.forEach((v, i) => dv.setUint32(i * 4, v, true));
+				this.#u8.fill(0, buf, buf + len).set(b.subarray(0, len), buf);
 				return b.length;
+			},
+			// (buf, len) -> i32, the size of the cwd with its NUL; written only if there is room for all of it
+			start_cwd: (buf: number, len: number) => {
+				const { cwd } = this.#linux!, size = cwd.length + 1;
+				buf >>>= 0;
+				if (len >>> 0 < size) return size;
+				if (!this.#inside(buf, size)) return -EFAULT;
+				const mem = this.#u8;
+				mem.set(cwd, buf);
+				mem[buf + cwd.length] = 0;
+				return size;
 			},
 		};
 	}
 
 	#syscall(nr: number, n: number, args: number): Maybe<bigint> {
+		// Functions of their own: their msghdr has pointers, and R_SYSCALL's arguments for them are not Linux's.
+		if (nr === SYS_sendmsg || nr === SYS_recvmsg) return BigInt(-ENOSYS);
 		if (n > 6) return BigInt(-EINVAL);
 		if (!this.#inside(args, n * 16)) return BigInt(-EFAULT);
 		const u8 = this.#u8, dv = this.#dv;
@@ -1052,6 +1083,12 @@ class Program {
 			const len = dv.getUint32(p + 4, true), ptr = Number(value);
 			total += len;
 			if (total > LINUX_MAX) return BigInt(-EBIG);
+			// NULL: the call gets it as such, and its size.
+			if (!ptr) {
+				req.u32(0).u32(len).u64(0n);
+				imm[i] = 0;
+				continue;
+			}
 			if (!this.#inside(ptr, len)) return BigInt(-EFAULT);
 			req.u32(kind).u32(len).u64(0n);
 			if (kind & 1) data.push(u8.subarray(ptr, ptr + len));
@@ -1070,6 +1107,76 @@ class Program {
 			if (nr === SYS_close) this.#preopens.delete(imm[0]!);
 			else if (nr === SYS_dup3) this.#preopens.delete(imm[1]!);
 			return v.getBigInt64(0, true);
+		});
+	}
+
+	/**
+	 * struct ul_msghdr, a wasm32 msghdr: u32 name, namelen, iov, iovlen,
+	 * control, controllen, flags; an iovec is u32 base, len. Everything is
+	 * checked before the call, so that no message is taken and then lost. A
+	 * negative errno if it is not one; `size`: the data's.
+	 */
+	#msghdr(ptr: number): number | { name: number; namelen: number; iovs: Array<[number, number]>; size: number; control: number; controllen: number } {
+		if (!this.#inside(ptr, 28)) return -EFAULT;
+		const dv = this.#dv, u32 = (i: number) => dv.getUint32(ptr + i * 4, true);
+		const name = u32(0), iov = u32(2), iovlen = u32(3), control = u32(4), controllen = u32(5);
+		if (name && u32(1) > 0x7fffffff) return -EINVAL;
+		const namelen = name ? Math.min(u32(1), NAME_MAX) : 0;
+		if (iovlen > IOV_MAX) return -EMSGSIZE;
+		if (!this.#inside(iov, iovlen * 8)) return -EFAULT;
+		const iovs = this.#iovs(iov, iovlen), size = iovs.reduce((s, [, l]) => s + l, 0);
+		if (namelen + size + controllen > LINUX_MAX) return -EBIG;
+		if (!this.#inside(name, namelen) || !iovs.every(([p, l]) => this.#inside(p, l))) return -EFAULT;
+		if (control && !this.#inside(control, controllen)) return -EFAULT;
+		return { name, namelen, iovs, size, control, controllen };
+	}
+
+	/** sendmsg() as kwwasi's R_SYSCALL has it: fd, in name, in data, in control, flags. */
+	#sendmsg(fd: number, ptr: number, flags: number): Maybe<number> {
+		const m = this.#msghdr(ptr);
+		if (typeof m === "number") return m;
+		const u8 = this.#u8, req = new Enc(88).u32(SYS_sendmsg).u32(5).u32(0).u32(0).u64(BigInt(fd));
+		// Kind 1 (in), or 0 for NULL.
+		req.u32(m.name ? 1 : 0).u32(m.namelen).u64(0n).u32(1).u32(m.size).u64(0n).u32(m.control ? 1 : 0).u32(m.controllen).u64(0n);
+		req.u32(0).u32(0).u64(BigInt(flags));
+		const data = m.iovs.map(([p, l]) => u8.subarray(p, p + l));
+		if (m.name) data.unshift(u8.subarray(m.name, m.name + m.namelen));
+		if (m.control) data.push(u8.subarray(m.control, m.control + m.controllen));
+		return then(this.#call(R_SYSCALL, req, data), (r) => r.linux ? -r.linux : this.#u32(r) | 0);
+	}
+
+	/** recvmsg(): fd, out name, out data, out control, out u32 namelen, controllen, flags, then flags. */
+	#recvmsg(fd: number, ptr: number, flags: number): Maybe<number> {
+		const m = this.#msghdr(ptr);
+		if (typeof m === "number") return m;
+		const req = new Enc(104).u32(SYS_recvmsg).u32(6).u32(0).u32(0).u64(BigInt(fd));
+		// Kind 2 (out), or 0 for NULL.
+		req.u32(m.name ? 2 : 0).u32(m.namelen).u64(0n).u32(2).u32(m.size).u64(0n).u32(m.control ? 2 : 0).u32(m.controllen).u64(0n);
+		req.u32(2).u32(12).u64(0n).u32(0).u32(0).u64(BigInt(flags));
+		return then(this.#call(R_SYSCALL, req), (r) => {
+			if (r.linux) return -r.linux;
+			const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength), mem = this.#u8, dv = this.#dv;
+			let at = 8;
+			const next = () => {
+				const len = v.getUint32(at, true), b = r.data.subarray(at + 4, at + 4 + len);
+				at += 4 + len;
+				return b;
+			};
+			if (m.name) mem.set(next(), m.name);
+			const data = next();
+			let put = 0;
+			for (const [p, l] of m.iovs) {
+				if (put >= data.length) break;
+				mem.set(data.subarray(put, put + l), p);
+				put += l;
+			}
+			if (m.control) mem.set(next(), m.control);
+			// The lengths and flags, after the rest: `at` is past their size.
+			at += 4;
+			if (m.name) dv.setUint32(ptr + 4, v.getUint32(at, true), true);
+			dv.setUint32(ptr + 20, v.getUint32(at + 4, true), true);
+			dv.setUint32(ptr + 24, v.getUint32(at + 8, true), true);
+			return this.#u32(r) | 0;
 		});
 	}
 
@@ -1119,7 +1226,7 @@ class Program {
 		for (let i = 0; i < nact && !bad; i++) {
 			const a = (j: number) => dv.getUint32(at + i * 20 + j * 4, true);
 			room -= 24;
-			req.u32(a(0)).u32(a(1)).u32(a(2)).u32(a(3)).str(a(4) ? str(a(4)) : none);
+			req.u32(a(0)).u32(a(1)).u32(a(2)).u32(a(3)).str(a(4) || a(0) === ACTION_OPEN ? str(a(4)) : none);
 		}
 		if (ids && !bad) {
 			const n = flags & SPAWN_GROUPS ? u32(15) : 0;
@@ -1134,14 +1241,20 @@ class Program {
 	}
 
 	/**
-	 * The signals caught since the last call. Where the owner can tell this
+	 * The caught signals in `mask`, which are then taken. Where the owner can tell this
 	 * thread that there are any (CH_SIGNAL), a call without one costs no
 	 * request. CH_SIGNAL is cleared first: a signal after kwwasi's answer sets
-	 * it again, and one before it that sets it late only costs a request.
+	 * it again, and one before it that sets it late only costs a request; so
+	 * do signals outside of `mask`, which stay. Not in a program with `sigfd`:
+	 * that can be seen readable, by any thread, before the owner has told.
 	 */
-	#sigtake(): Maybe<bigint> {
+	#sigtake(mask: bigint): Maybe<bigint> {
 		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) return 0n;
-		return then(this.#call(R_SIGTAKE, new Enc()), (r) => r.linux ? 0n : this.#u64(r));
+		return then(this.#call(R_SIGTAKE, new Enc().u64(mask)), (r) => {
+			if (r.linux) return 0n;
+			if (this.#sigHint && new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength).getBigUint64(8, true)) Atomics.store(this.#ctl!, CH_SIGNAL, 1);
+			return this.#u64(r);
+		});
 	}
 
 	/** The import object for `module`: the functions it imports from wasi_snapshot_preview1 and wasi_unstable (WASI0). */
@@ -1329,11 +1442,16 @@ class Program {
 				continue;
 			}
 			if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") {
-				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts its worker), or a negative errno.
+				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts it on "spawned"), or a negative errno.
 				(out[imp.module] ??= {})[imp.name] = (arg: number) => {
 					if (!this.#ch) return -E.NOTSUP;
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
-					return r.err ? -r.err : this.#u32(r) | 0;
+					if (r.err) return -r.err;
+					const tid = this.#u32(r);
+					const n = Atomics.load(this.#ctl!, CH_SPAWNED) + 1;
+					this.#port.post({ t: "spawned", tid, n });
+					Atomics.store(this.#ctl!, CH_SPAWNED, n);
+					return tid | 0;
 				};
 				continue;
 			}
@@ -1341,7 +1459,8 @@ class Program {
 			const ns = (out[imp.module] ??= {});
 			if (imp.module === LINUX_MODULE) {
 				const f = linux[imp.name];
-				if (f) ns[imp.name] = this.#ch || imp.name === "start_info" ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
+				if (imp.name === "sigfd") this.#sigHint = false;
+				if (f) ns[imp.name] = this.#ch || imp.name.startsWith("start_") ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
 				continue;
 			}
 			const r = (imp.module === "wasi_unstable" ? remote0 : remote)[imp.name];

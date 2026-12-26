@@ -1214,31 +1214,40 @@ parts that are easy to get wrong.
   calls, and a program without threads pays nothing for them: thread-spawn
   is a request (R_SPAWN) on the spawning thread's connection, kwwasi's new
   pthread connects with THREAD (the program's token from MODULE), and the
-  owner hands that connection to its `Program`. Threads need
+  owner hands that connection to its `Program`. The new thread's worker
+  gets its "start" only 1 ms or more after the spawning thread's
+  thread-spawn returned the tid ("spawned", then CH_SPAWNED):
+  Zig's `std.Thread.spawn()` stores the tid after thread-spawn returns, over
+  the 0 of a thread that ended before, and its `join()` then never returns.
+  Threads need
   SharedArrayBuffer, so the shared path: on the message path such a module
   (or any with a shared memory) exits 126 at its start. zig 0.16's
   wasi-libc has only a thread stub (no C pthreads); `test/wasi/threads.zig`
   uses std.Thread, with the no_panic handler (the default one does not
   build for threaded wasm32-wasi) and a page-aligned allocator buffer
   (std.Thread aligns relative to its allocation's start).
-- The Linux module (import module `unkernel_linux_v1`; kwwasi.c's top has
+- The Linux module (import module `unkernel_linux_v0`; kwwasi.c's top has
   the design and its reasons, `test/wasi/unkernel-linux.h` the C
   declarations, `Program`'s `#linuxCalls()` this side): `syscall` (arm64
   numbers and structs; each argument a number, or an in, out or inout
-  buffer), `spawn` (kwwasi's posix_spawn: argv, environment, cwd, file
-  actions, session, process group, uid, gid, groups, signal mask),
-  `sigaction` and `sigtake` (a caught signal is a bit taken at a poll
-  point), and `start_info` (pid, ppid, uid, euid, gid, egid, cwd, as they
-  were at START). Errors are negative Linux errnos. The name is not `unkernel`, the module of the
-  kernel's own host imports, and has a version, as preview 1's.
+  buffer), `sendmsg` and `recvmsg` (a wasm32 msghdr with iovecs), `spawn`
+  (kwwasi's posix_spawn: argv, environment, cwd, file actions, session,
+  process group, uid, gid, groups, signal mask),
+  `sigaction` and `sigtake` (a caught signal is a bit taken, by mask, at a
+  poll point), `sigfd` (a descriptor that is readable while one is not
+  taken), and `start_info` (pid, ppid, uid, euid, gid, egid; new fields go
+  at the end) and `start_cwd`, as they were at START. Errors are negative Linux errnos. The name is not `unkernel`, the module of the
+  kernel's own host imports, and has a version, as preview 1's; `v0` may
+  still change without another name.
   - kwwasi does the calls of its `rules[]` table only, else ENOSYS: a call
     is done with real pointers into kwwasi's buffers, so each needs a rule
     that says what its arguments are and how large. Add a call with a rule
     there and a check in `test/wasi/linux.c` or `linux-io.c`; one that may
     block also needs a case in `do_syscall()` that waits in `wait_fds()`. At
     most 1 MiB of buffers a call, and no pointers inside a struct: sendmsg
-    and recvmsg take the msghdr's name, data and control as buffers of their
-    own (one data buffer, no iovec; no sendmmsg or recvmmsg). Control
+    and recvmsg are imports of their own (ENOSYS in `syscall`), whose msghdr
+    `Program` turns into R_SYSCALL's name, data and control buffers, the
+    iovecs gathered into one (no sendmmsg or recvmmsg). Control
     messages are copied by type (`cmsg_ok()`), and a descriptor of kwwasi's
     in SCM_RIGHTS is EBADF.
   - A wait for a file lock tries again every 20 ms at most (no poll()
@@ -1249,13 +1258,15 @@ parts that are easy to get wrong.
   - Descriptors are WASI's, number for number; kwwasi's own are EBADF.
     `KWWASI_CWD` does not apply: descriptor 3 is "/" and paths on it are from
     "/"; the program makes relative ones absolute (`chdir()` in wasi-libc to
-    start_info's cwd first), or uses AT_FDCWD (-100), the process's cwd.
+    start_cwd's first), or uses AT_FDCWD (-100), the process's cwd.
   - Signals: kwwasi sends EV_SIGNAL when a caught one comes, also between
     requests, so the owner reads such a program's connection ahead
     (`Link.watch()`) and sets CH_SIGNAL in the channel, where `sigtake` sees
-    it without a request; on the message path, and in threads, `sigtake`
-    is a request each time. While one is not taken, calls that would wait
-    are EINTR, `fd_read` and `poll_oneoff` too; a `poll_oneoff` with clocks
+    it without a request; on the message path, in threads, and in a program
+    that imports `sigfd` (readable before CH_SIGNAL is set), `sigtake` is a
+    request each time. One that is not taken ends one call that would
+    wait with EINTR (`sig_new`), `fd_read` and `poll_oneoff` too, not every
+    one: libraries that call again after EINTR would spin; a `poll_oneoff` with clocks
     alone is therefore a request in such a program, not a wait in the worker.
     Only the program's own thread is interrupted.
   - Both paths work, the message path in a page without cross-origin
