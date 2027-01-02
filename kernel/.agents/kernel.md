@@ -53,7 +53,8 @@ cd ../../../kernel
   from `alloc_contig_pages()` with it, the `folio_ref_add()` skip,
   `drop_caches()` for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2)
   for cgroup device filters only), 9p `metatimeout`, the clunks reclaim
-  leaves to a work item and netfs's `zero_point` raised when a file grows
+  leaves to a work item, the packets virtio's vsock leaves on a busy
+  socket's backlog and netfs's `zero_point` raised when a file grows
   on the server, the kthread park
   points, the cgroup freezer's trap left for a park cycle, the random
   vmfork reseed, the sched, cpuset fork, kthread, workqueue and csd hooks
@@ -129,7 +130,7 @@ cd ../../../kernel
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 9. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 10. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -186,7 +187,10 @@ a patch re-export.
   short of memory needs the 15 MiB more), and a take fails when a page
   of the area cannot move right then (a folio under I/O); the caches
   then stay as they are, and a request a second or more later tries
-  again. kwemu keeps `Grow.due` across `kw_host_reset()`, so a snapshot
+  again, twice as long after each failed take up to 64 s (a page that
+  something holds, as vmsplice() into a pipe does, may never move;
+  `../test/cache-retry.c`).
+  kwemu keeps `Grow.due` across `kw_host_reset()`, so a snapshot
   taken between the take and the growth loses neither.
   Pageblocks are 256 KiB on UP too for this (`kw_defconfig`; kernel/config.md).
   Measured 2026-12-20 at 512 MiB with memory full of page cache and 127
@@ -643,10 +647,10 @@ stay arm64's; what x86-64 lays out or numbers differently is in
 
 `vmlinux` uses memory64 and table64. `./build.sh lower` runs it
 through Binaryen (`wasm-opt -g --strip-dwarf --memory64-lowering --table64-lowering
--O2`, about 3 s) to make `vmlinux32.wasm`. Pointers stay i64 in the code
-and at the JS boundary, so imports, exports and JSPI are unchanged; only memory
-and table accesses are wrapped to i32, which is exact because RAM is below
-4 GiB. The runtime picks the memory type with `moduleIsMemory64()` and a
+--no-inline=kw_x64_run -O2`, about 3 s) to make `vmlinux32.wasm`. Pointers
+stay i64 in the code and at the JS boundary, so imports, exports and JSPI are
+unchanged; only memory and table accesses are wrapped to i32, which is exact
+because RAM is below 4 GiB. The runtime picks the memory type with `moduleIsMemory64()` and a
 shared memory with `moduleIsSharedMemory()`, which read the module's
 `target_features` section.
 
