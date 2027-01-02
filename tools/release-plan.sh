@@ -3,8 +3,8 @@
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # What .github/workflows/release.yml decides and reports: which of
 # the components with a GitHub release of their own (kwemu, graphics, kernel,
-# distros: DIR/release.sh, tag DIR-v<version>) to release from HEAD, and
-# whether the SDK (npm and the release v<version>, sdk-release.yml).
+# base, distros: DIR/release.sh, tag DIR-v<YYMMDD>-<commit>) to release from
+# HEAD, and whether the SDK (npm and the release v<version>, sdk-release.yml).
 #
 #   tools/release-plan.sh --plan [auto|all|none|COMPONENT[,COMPONENT...]]
 #   tools/release-plan.sh --summary
@@ -15,12 +15,15 @@
 # (the default) picks a component
 #   - without a release;
 #   - with a change in its inputs (component_paths) between its newest
-#     release's commit and HEAD, or in package.json's version;
-#   - whose pin file names another upstream release than its newest release
-#     was built with (kernel: kwemu, distros: graphics);
-#   - whose upstream has a release of this commit, which it has not.
-# `none` picks none (only with SDK=true). A list picks those it names, changed or not. Whatever consumes a picked
-# component is picked too: kernel after kwemu, distros after graphics. With
+#     release's commit and HEAD (package.json is none: its version is the
+#     SDK's, and only names a component's release);
+#   - whose newest release was built with another upstream release than the
+#     newest one (kernel: kwemu, base: kernel, distros: graphics).
+# `none` picks none (only with SDK=true). A list picks those it names, changed
+# or not. Whatever consumes a picked component is picked too: kernel after
+# kwemu, base after kernel, distros after graphics. The distro images only
+# boot on the base bundle while they are built, so a new base picks no
+# distros, but picked distros wait for it. With
 # RELEASE=true a component that has a release of this version already is left
 # out, with a note.
 #
@@ -28,14 +31,16 @@
 # version, whatever the arguments. Otherwise an SDK release whose tag exists
 # is refused: "Re-run failed jobs" of its run finishes one that broke.
 #
-# Outputs ($GITHUB_OUTPUT): version; release; true or false under sdk and each
-# component's name; reasons, JSON of why, by component; kwemu-tag and graphics-tag, the
-# release of this commit that kernel and distros are to be built with (made in
-# this run, or there already), empty for the committed pin's.
+# Outputs ($GITHUB_OUTPUT): version, the SDK's (<package.json's version>-
+# <YYMMDD>-<commit>), and component-version, the components' (without the
+# first part); release; true or false under sdk and each
+# component's name; reasons, JSON of why, by component; kwemu-tag, kernel-tag,
+# base-tag and graphics-tag, the release that kernel, base and distros are to
+# be built with: this commit's (made in this run, or there already), else the
+# newest one.
 #
-# --summary says what became of it, and prints the lines to commit to the pin
-# files for the releases above. It gets the workflow's `needs` as JSON in
-# $NEEDS, and writes those lines into the pin files of the checkout.
+# --summary says what became of it. It gets the workflow's `needs` as JSON in
+# $NEEDS.
 #
 # Both print Markdown, also to $GITHUB_STEP_SUMMARY.
 set -euo pipefail
@@ -49,14 +54,12 @@ usage() { echo "usage: tools/release-plan.sh --plan [auto|all|none|COMPONENT[,CO
 report() { tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 
 # Upstreams before what consumes them.
-components=(kwemu graphics kernel distros)
-declare -A upstream=([kernel]=kwemu [distros]=graphics)
-declare -A pin_file=([kwemu]=kernel/kwemu.pin [graphics]=distros/graphics.pin)
-declare -A pin_name=([kwemu]=KWEMU_TAG [graphics]=GRAPHICS_TAG)
-pinned() { sed -n "s/^${pin_name[$1]}=//p" "${pin_file[$1]}"; }
+components=(kwemu graphics kernel base distros)
+consumed=(kwemu graphics kernel base)   # those that have a consumer
+declare -A upstream=([kernel]=kwemu [base]=kernel [distros]=graphics)
 
 # component_paths COMPONENT: git pathspecs of what its release.sh reads, but
-# the documentation (*.md) and the pin of its upstream (pin_moved).
+# the documentation (*.md).
 component_paths() {
 	case "$1" in
 	# --build: `zig build` in kwemu/, without its tests. zig_pin has the rest.
@@ -64,13 +67,23 @@ component_paths() {
 	# --build: every artifact's build script and guest/build.sh. js/ is the
 	# SDK's side.
 	graphics) printf '%s\n' graphics ':!graphics/js' ':!graphics/test' ':(exclude,glob)graphics/*/**/test/**' tools/env.sh tools/install-tree.sh ;;
-	# --build: kernel/ and the kw_emu.h that must be the pinned kwemu's;
-	# --test: the initramfs of base/build.sh, with graphics/guest/build.sh's
-	# kwbox tools. The SDK that boots it (js/) is not part of this.
-	kernel) printf '%s\n' kernel ':!kernel/kwemu.pin' kwemu/include/kw_emu.h base graphics/guest graphics/virgl/bridge/vtest-bridge.c tools/env.sh tools/install-tree.sh ;;
-	# --build: distros/ and tools/; the bundle, the SDK and the graphics
-	# files are the pinned releases'.
-	distros) printf '%s\n' distros ':!distros/graphics.pin' tools/env.sh tools/install-tree.sh ;;
+	# --build: kernel/ and the kw_emu.h that must be the kwemu release's. What
+	# only its --test reads (base/, graphics/, js/) changes no kernel.
+	kernel) printf '%s\n' kernel kwemu/include/kw_emu.h tools/env.sh tools/release-index.py ;;
+	# --build: base/build.sh without the test programs, what it takes from
+	# graphics/ (graphics/guest/build.sh --base: the VA-API driver, kwbox's
+	# GL forwarder), kernel/build.sh's datadisk and base steps with their
+	# tools, and page-assets.ts. That one's split is web/scripts/kernel.ts's,
+	# mostly about other things: the code that decides the bytes is kpatch.ts.
+	base)
+		printf '%s\n' base ':!base/src/test' \
+			graphics/guest/build.sh graphics/guest/kwbox-tools.h graphics/kwva ':!graphics/kwva/test' graphics/virgl/bridge/vtest-bridge.c \
+			kernel/build.sh kernel/tools/{bundle,kwdiff,kwremap,kwsparse}.mjs js/core/{kpatch,kremap,kwsparse,zero-scan}.ts \
+			web/scripts/page-assets.ts tools/env.sh tools/install-tree.sh tools/release-index.py
+		;;
+	# --build: distros/ and tools/; the graphics files are a release's, and
+	# the bundle and the SDK only boot the images.
+	distros) printf '%s\n' distros tools/env.sh tools/install-tree.sh tools/release-index.py ;;
 	esac
 	echo ':!*.md'
 }
@@ -80,19 +93,20 @@ newest_tag() { git for-each-ref --sort=-creatordate --count=1 --format='%(refnam
 
 zig_pin() { git show "$1:tools/env.sh" | grep '^ZIG_'; }
 
-# pin_moved COMPONENT TAG: why, if its pin changed since TAG to another
-# release than TAG was built with. A release may have been built with a newer
-# one than was committed then (kwemu-tag, above), so committing that one
-# later asks for no new release.
-pin_moved() {
-	local up="${upstream[$1]:-}" file index built now
+# upstream_moved COMPONENT TAG: why, if its release TAG was built with another
+# release of its upstream than the newest.
+upstream_moved() {
+	local up="${upstream[$1]:-}" index key built now
 	[ -n "$up" ] || return 0
-	file="${pin_file[$up]}"
-	! git diff --quiet "$2" HEAD -- "$file" || return 0
-	case "$1" in kernel) index=kernel.json ;; distros) index=build.json ;; esac
-	built="$(gh release download "$2" -p "$index" -O - | jq -er ".$up.tag")" || built="an unknown $up release"
-	now="$(pinned "$up")"
-	[ "$built" = "$now" ] || echo "$file has $now, $2 was built with $built"
+	now="$(newest_tag "$up")"
+	[ -n "$now" ] || return 0
+	case "$1" in
+	kernel) index=kernel.json key=.kwemu.tag ;;
+	base) index=base.json key=.kernel_release.tag ;;
+	distros) index=build.json key=.graphics.tag ;;
+	esac
+	built="$(gh release download "$2" -p "$index" -O - | jq -er "$key")" || built="an unknown $up release"
+	[ "$built" = "$now" ] || echo "the newest $up release is $now, $2 was built with $built"
 }
 
 # why COMPONENT: why it needs a release; nothing if it does not.
@@ -102,10 +116,6 @@ why() {
 	[ -n "$tag" ] || { echo "no $1 release yet"; return; }
 	# Released from this commit, or from a later one (an old run started again).
 	! git merge-base --is-ancestor HEAD "$tag" || return 0
-	if [ "$(git show "$tag:package.json" | jq -r .version)" != "$(jq -r .version package.json)" ]; then
-		echo "package.json's version changed since $tag"
-		return
-	fi
 	mapfile -t paths < <(component_paths "$1")
 	files="$(git diff --name-only --no-renames "$tag" HEAD -- "${paths[@]}")"
 	if [ -n "$files" ]; then
@@ -117,17 +127,19 @@ why() {
 		echo "the Zig pin in tools/env.sh changed since $tag"
 		return
 	fi
-	why="$(pin_moved "$1" "$tag")"
+	why="$(upstream_moved "$1" "$tag")"
 	echo "$why"
 }
 
 plan() {
-	local selection="${1:-auto}" release="${RELEASE:-false}" sdk="${SDK:-false}" version c up tag reason list
+	local selection="${1:-auto}" release="${RELEASE:-false}" sdk="${SDK:-false}" version cversion c up tag reason list
 	local -A selected=() reasons=() tags=()
+	# The components' version, and the SDK's: package.json's before it.
+	cversion="$(release_version "$(git rev-parse HEAD)")"
 	case "${GITHUB_REF:-}" in
 	refs/tags/v*) version="${GITHUB_REF#refs/tags/v}" selection=none sdk=true release=true ;;
 	*)
-		version="$(release_version "$(git rev-parse HEAD)")"
+		version="$(jq -er .version "$root/package.json")-$cversion"
 		[ "$sdk$release" != truetrue ] || ! has_tag "v$version" ||
 			die "tag v$version exists already: this commit's SDK has been released (or its release broke: re-run that run's failed jobs)"
 		;;
@@ -159,24 +171,21 @@ plan() {
 			reason="asked for"
 		fi
 		if [ -z "$reason" ] && [ -n "$up" ]; then
-			if [ "${selected[$up]}" = true ]; then
-				reason="consumes $up, which is picked"
-			elif [ -z "$list" ] && [ -n "${tags[$up]}" ] && ! has_tag "$c-v$version"; then
-				reason="has no release with ${tags[$up]}"
-			fi
+			[ "${selected[$up]}" != true ] || reason="consumes $up, which is picked"
 		fi
 		if [ -z "$reason" ]; then
 			[ -n "$list" ] && reason="not asked for" || reason="no change since $(newest_tag "$c")"
-		elif [ "$release" = true ] && has_tag "$c-v$version"; then
-			reason="released already as $c-v$version"
+		elif [ "$release" = true ] && has_tag "$c-v$cversion"; then
+			reason="released already as $c-v$cversion"
 		else
 			selected[$c]=true
 		fi
 		reasons[$c]="$reason"
-		# This commit's release of it, for what consumes it.
-		tags[$c]=''
-		if has_tag "$c-v$version" || { [ "$release" = true ] && [ "${selected[$c]}" = true ]; }; then
-			tags[$c]="$c-v$version"
+		# What consumes it is built with this commit's release of it, else
+		# with the newest.
+		tags[$c]="$(newest_tag "$c")"
+		if has_tag "$c-v$cversion" || { [ "$release" = true ] && [ "${selected[$c]}" = true ]; }; then
+			tags[$c]="$c-v$cversion"
 		fi
 	done
 
@@ -184,15 +193,15 @@ plan() {
 	case "${GITHUB_REF:-}" in refs/tags/v*) reasons[sdk]="the tag v$version was pushed" ;; esac
 
 	{
-		echo "### Plan: $([ "$release" = true ] && echo release || echo "dry run") of $version ($selection)"
+		echo "### Plan: $([ "$release" = true ] && echo release || echo "dry run") of $cversion ($selection)"
 		echo
 		echo "| Component | Run | Why |"
 		echo "| --- | --- | --- |"
 		for c in "${components[@]}" sdk; do
 			up="${upstream[$c]:-}" reason="${reasons[$c]}"
 			if [ -n "$up" ] && [ "${selected[$c]}" = true ]; then
-				tag="${tags[$up]:-$(pinned "$up") (the committed pin)}"
-				reason+="; built with $tag"
+				reason+="; built with ${tags[$up]:-no $up release}"
+				[ "$c" != distros ] || reason+=" on ${tags[base]:-no base release}"
 			fi
 			echo "| $c | $([ "${selected[$c]}" = true ] && echo yes || echo no) | $reason |"
 		done
@@ -201,9 +210,10 @@ plan() {
 
 	{
 		echo "version=$version"
+		echo "component-version=$cversion"
 		echo "release=$release"
 		for c in "${components[@]}" sdk; do echo "$c=${selected[$c]}"; done
-		for c in kwemu graphics; do echo "$c-tag=${tags[$c]}"; done
+		for c in "${consumed[@]}"; do echo "$c-tag=${tags[$c]}"; done
 		echo "reasons=$(for c in "${components[@]}" sdk; do jq -n --arg c "$c" --arg r "${reasons[$c]}" '{($c): $r}'; done | jq -sc add)"
 	} >> "${GITHUB_OUTPUT:-/dev/null}"
 }
@@ -212,12 +222,13 @@ plan() {
 need() { jq -r "$1 // empty" <<< "$NEEDS"; }
 
 summary() {
-	local release version c result state tag lines url repo="${GITHUB_REPOSITORY:-pithings/unkernel}"
+	local release version cversion c result state tag url repo="${GITHUB_REPOSITORY:-pithings/unkernel}"
 	[ -n "${NEEDS:-}" ] || die "no \$NEEDS"
 	version="$(need .plan.outputs.version)" release="$(need .plan.outputs.release)"
+	cversion="$(need '.plan.outputs["component-version"]')"
 	url="${GITHUB_SERVER_URL:-https://github.com}/$repo/releases/tag"
 	{
-		echo "### $([ "$release" = true ] && echo Release || echo "Dry run") of $version"
+		echo "### $([ "$release" = true ] && echo Release || echo "Dry run") of $cversion"
 		echo
 		echo "| Component | Result | Why |"
 		echo "| --- | --- | --- |"
@@ -230,7 +241,7 @@ summary() {
 				success)
 					state="passed, nothing published"
 					if [ "$release" = true ]; then
-						tag="$c-v$version"
+						tag="$c-v$cversion"
 						[ "$c" != sdk ] || tag="v$version"
 						state="published [$tag]($url/$tag)"
 						# Only this repository publishes the package (sdk-release.yml).
@@ -244,29 +255,8 @@ summary() {
 			echo "| $c | $state | $(need ".plan.outputs.reasons | fromjson[\"$c\"]") |"
 		done
 		echo
-		[ "$release" = true ] || echo "A dry run publishes nothing, so kernel and distros were built with the releases the plan names, not with this run's kwemu and graphics."
+		[ "$release" = true ] || echo "A dry run publishes nothing, so kernel, base and distros were built with the releases the plan names, not with this run's kwemu, kernel and graphics."
 	} | report
-
-	for c in kwemu graphics; do
-		tag="$(need ".plan.outputs[\"$c-tag\"]")"
-		[ -n "$tag" ] && [ "$tag" != "$(pinned "$c")" ] || continue
-		# Picked, but not published.
-		[ "$(need ".plan.outputs[\"$c\"]")" != true ] || [ "$(need ".[\"$c\"].result")" = success ] || continue
-		case "$c" in
-		kwemu) kernel/release.sh --pin "$tag" >/dev/null ;;
-		graphics) distros/build.sh graphics --pin "$tag" >/dev/null ;;
-		esac
-		lines="$(grep -E '^[A-Z0-9_]+=[^"]*$' "${pin_file[$c]}")"
-		{
-			echo
-			echo "Commit to \`${pin_file[$c]}\`:"
-			echo
-			echo '```sh'
-			echo "$lines"
-			echo '```'
-		} | report
-		[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning file=${pin_file[$c]}::$tag is released; commit its pin:%0A${lines//$'\n'/%0A}"
-	done
 }
 
 case "${1:-}" in
